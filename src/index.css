@@ -152,6 +152,7 @@ body {
   display: flex;
   flex-direction: column;
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
+  contain: layout style;
 }
 
 .visualizer-bars {
@@ -175,7 +176,8 @@ body {
   border-radius: 20px;
   font-weight: bold;
   text-transform: uppercase;
-  transition: all 0.3s ease;
+  transition: background-color 0.3s ease, color 0.3s ease;
+  contain: layout style;
 }
 
 .drop-phase-badge.normal {
@@ -187,12 +189,14 @@ body {
   background: linear-gradient(90deg, #a855f7, #ec4899);
   color: white;
   animation: pulse-fast 0.5s infinite alternate;
+  will-change: transform, opacity;
 }
 
 .drop-phase-badge.drop {
   background: #ec4899;
   color: white;
   animation: shake 0.5s infinite;
+  will-change: transform;
 }
 
 @keyframes pulse-fast {

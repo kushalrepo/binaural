@@ -2,6 +2,151 @@ import { useState, useEffect, useRef } from 'react';
 import * as Tone from 'tone';
 import './index.css';
 
+const CHORDS = [
+  ['C4', 'Eb4', 'G4', 'Bb4'], // Cm7
+  ['Ab3', 'C4', 'Eb4', 'G4'], // Abmaj7
+  ['F3', 'Ab3', 'C4', 'Eb4'], // Fm7
+  ['Bb3', 'D4', 'F4', 'Ab4'], // Bb7
+];
+
+const EQ_FREQS = [100, 300, 700, 1200, 2000, 3500, 5500, 8000, 11000, 15000];
+const INSTRUMENT_NAMES = ['pad', 'bell', 'string', 'pluck', 'bass'];
+
+const INSTRUMENT_CONFIGS = {
+  pad: {
+    Voice: Tone.FMSynth,
+    maxPolyphony: 12,
+    options: {
+      volume: 0,
+      oscillator: { type: 'sine' },
+      modulation: { type: 'triangle' },
+      envelope: { attack: 0.4, decay: 0.8, sustain: 0.7, release: 0.9 },
+    },
+  },
+  bell: {
+    Voice: Tone.FMSynth,
+    maxPolyphony: 8,
+    options: {
+      volume: 0,
+      oscillator: { type: 'sine' },
+      modulation: { type: 'sine' },
+      envelope: { attack: 0.01, decay: 0.8, sustain: 0, release: 0.6 },
+    },
+  },
+  string: {
+    Voice: Tone.AMSynth,
+    maxPolyphony: 8,
+    options: {
+      volume: 0,
+      oscillator: { type: 'sawtooth' },
+      modulation: { type: 'sine' },
+      envelope: { attack: 0.3, decay: 0.6, sustain: 0.6, release: 0.8 },
+    },
+  },
+  pluck: {
+    Voice: Tone.FMSynth,
+    maxPolyphony: 6,
+    options: {
+      volume: 0,
+      oscillator: { type: 'triangle' },
+      modulation: { type: 'sine' },
+      envelope: { attack: 0.01, decay: 0.15, sustain: 0, release: 0.15 },
+    },
+  },
+  bass: {
+    Voice: Tone.FMSynth,
+    maxPolyphony: 1,
+    options: {
+      volume: 0,
+      oscillator: { type: 'triangle' },
+      modulation: { type: 'square' },
+      envelope: { attack: 0.03, decay: 0.4, sustain: 0.5, release: 0.25 },
+    },
+  },
+};
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
+const packRgba32 = (r, g, b, a) => (
+  IS_LITTLE_ENDIAN
+    ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0
+);
+
+const WATERFALL_LUT = (() => {
+  const lut = new Uint32Array(256);
+  lut[0] = packRgba32(10, 10, 26, 255); // #0a0a1a
+  for (let v = 1; v < 256; v++) {
+    const intensity = Math.pow(v / 255, 3);
+    const h = 280 + intensity * 40;
+    const l = Math.max(10, intensity * 70) / 100;
+    const c = 1 - Math.abs(2 * l - 1);
+    const hp = h / 60;
+    const x = c * (1 - Math.abs((hp % 2) - 1));
+    const r1 = hp < 5 ? x : c;
+    const b1 = hp < 5 ? c : x;
+    const m = l - c / 2;
+    lut[v] = packRgba32(
+      Math.round((r1 + m) * 255),
+      Math.round(m * 255),
+      Math.round((b1 + m) * 255),
+      255
+    );
+  }
+  return lut;
+})();
+
+const createSynthRack = (outputNode, polyphonic) => {
+  const rack = {};
+  for (const name of INSTRUMENT_NAMES) {
+    const cfg = INSTRUMENT_CONFIGS[name];
+    if (polyphonic && cfg.maxPolyphony > 1) {
+      rack[name] = new Tone.PolySynth({
+        voice: cfg.Voice,
+        maxPolyphony: cfg.maxPolyphony,
+        options: cfg.options,
+      }).connect(outputNode);
+    } else {
+      rack[name] = new cfg.Voice(cfg.options).connect(outputNode);
+    }
+  }
+  return rack;
+};
+
+const releaseSynth = (synth, time) => {
+  if (!synth) return;
+  try {
+    if (typeof synth.releaseAll === 'function') {
+      synth.releaseAll(time);
+    } else if (typeof synth.triggerRelease === 'function') {
+      synth.triggerRelease(time);
+    }
+  } catch {
+    // Ignore release errors if context is suspended or node was disposed
+  }
+};
+
+const applySynthHarmonicity = (synth, value) => {
+  if (!synth) return;
+  try {
+    if (synth.harmonicity) {
+      synth.harmonicity.value = value;
+    } else if (typeof synth.set === 'function') {
+      synth.set({ harmonicity: value });
+    }
+  } catch {
+    // Ignore parameter update errors before synth initialization
+  }
+};
+
+const applySynthVolume = (synth, db) => {
+  if (!synth) return;
+  try {
+    synth.volume.rampTo(db, 0.1);
+  } catch {
+    // Ignore volume ramp errors before synth initialization
+  }
+};
+
 function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   
@@ -73,9 +218,9 @@ function App() {
   const visualizerCanvasRef = useRef(null);
   const waterfallCanvasRef = useRef(null);
   const visualizerAnimRef = useRef(null);
-  const angleRef = useRef(0);
-  const animationRef = useRef(null);
-  
+  const isOrbitingRef = useRef(isOrbiting);
+  useEffect(() => { isOrbitingRef.current = isOrbiting; }, [isOrbiting]);
+
   // Procedural Engine Refs
   const procMixRef = useRef(null);
   const procSynthsRef = useRef(null);
@@ -84,15 +229,23 @@ function App() {
   const toneLeftPannerRef = useRef(null);
   const toneRightPannerRef = useRef(null);
   const intervalsRef = useRef({});
+  const lastNoteTimeRef = useRef({});
+  const prevHarmonicityRef = useRef({});
+  const prevVolumesRef = useRef({});
+  const preDropStateRef = useRef(null);
   const leftFreqRef = useRef(leftFreq);
   const rightFreqRef = useRef(rightFreq);
   const proceduralModeRef = useRef(proceduralMode);
   const activeInstrumentsRef = useRef(activeInstruments);
-  
+  const synthVolumesRef = useRef(synthVolumes);
+  const synthHarmonicityRef = useRef(synthHarmonicity);
+
   useEffect(() => { leftFreqRef.current = leftFreq; }, [leftFreq]);
   useEffect(() => { rightFreqRef.current = rightFreq; }, [rightFreq]);
   useEffect(() => { proceduralModeRef.current = proceduralMode; }, [proceduralMode]);
   useEffect(() => { activeInstrumentsRef.current = activeInstruments; }, [activeInstruments]);
+  useEffect(() => { synthVolumesRef.current = synthVolumes; }, [synthVolumes]);
+  useEffect(() => { synthHarmonicityRef.current = synthHarmonicity; }, [synthHarmonicity]);
 
   useEffect(() => {
     // Initialize AudioContext on first play to comply with browser autoplay policies
@@ -133,61 +286,122 @@ function App() {
     
     if (!mixBusRef.current) {
       mixBusRef.current = ctx.createGain();
-      
-      const freqs = [100, 300, 700, 1200, 2000, 3500, 5500, 8000, 11000, 15000];
-      eqFiltersRef.current = freqs.map(freq => {
+
+      eqFiltersRef.current = EQ_FREQS.map((freq, i) => {
         const filter = ctx.createBiquadFilter();
         filter.type = 'peaking';
         filter.frequency.value = freq;
         filter.Q.value = 1.414;
-        filter.gain.value = 0;
+        filter.gain.value = eqGainsRef.current[i] ?? 0;
         return filter;
       });
 
       mixBusRef.current.connect(eqFiltersRef.current[0]);
       for (let i = 0; i < eqFiltersRef.current.length - 1; i++) {
-        eqFiltersRef.current[i].connect(eqFiltersRef.current[i+1]);
+        eqFiltersRef.current[i].connect(eqFiltersRef.current[i + 1]);
       }
-      
+
+      // Prevent clipping when multiple instruments and bass drops sum together
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -12;
+      compressor.knee.value = 12;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.15;
+
       analyserRef.current = ctx.createAnalyser();
       analyserRef.current.fftSize = 2048;
       analyserRef.current.smoothingTimeConstant = 0.8;
       analyserRef.current.minDecibels = -90;
       analyserRef.current.maxDecibels = -10;
-      
-      eqFiltersRef.current[eqFiltersRef.current.length - 1].connect(analyserRef.current);
+
+      eqFiltersRef.current[eqFiltersRef.current.length - 1].connect(compressor);
+      compressor.connect(analyserRef.current);
       analyserRef.current.connect(ctx.destination);
     }
   };
 
+  const releaseAllSynths = (instruments = INSTRUMENT_NAMES) => {
+    const groups = [procSynthsRef.current, procLeftSynthsRef.current, procRightSynthsRef.current];
+    for (const group of groups) {
+      if (!group) continue;
+      for (const inst of instruments) {
+        releaseSynth(group[inst]);
+      }
+    }
+  };
+
+  const syncOrbitConnections = ({ tones = true, procedural = true } = {}) => {
+    if (!isOrbitingRef.current || !lfoRef.current || !lfoInverterRef.current) return;
+    if (tones) {
+      if (leftPannerRef.current) {
+        leftPannerRef.current.pan.value = 0;
+        lfoRef.current.connect(leftPannerRef.current.pan);
+      }
+      if (rightPannerRef.current) {
+        rightPannerRef.current.pan.value = 0;
+        lfoInverterRef.current.connect(rightPannerRef.current.pan);
+      }
+    }
+    if (procedural) {
+      if (toneLeftPannerRef.current) {
+        toneLeftPannerRef.current.pan.value = 0;
+        Tone.connect(lfoRef.current, toneLeftPannerRef.current.pan);
+      }
+      if (toneRightPannerRef.current) {
+        toneRightPannerRef.current.pan.value = 0;
+        Tone.connect(lfoInverterRef.current, toneRightPannerRef.current.pan);
+      }
+    }
+  };
+
+  const ensureOrbitLfo = (targets) => {
+    if (!isOrbitingRef.current) return;
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    const wasNew = !lfoRef.current;
+    if (wasNew) {
+      const lfo = ctx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.value = orbitSpeedRef.current / (2 * Math.PI);
+
+      const inverter = ctx.createGain();
+      inverter.gain.value = -1;
+      lfo.connect(inverter);
+
+      lfo.start();
+      lfoRef.current = lfo;
+      lfoInverterRef.current = inverter;
+    }
+    syncOrbitConnections(wasNew ? { tones: true, procedural: true } : targets);
+  };
+
+  const restorePreDropSnapshot = () => {
+    if (!preDropStateRef.current) return;
+    const snap = preDropStateRef.current;
+    setActiveInstruments(snap.activeInstruments);
+    setSynthIntervals(snap.synthIntervals);
+    setSynthVolumes(snap.synthVolumes);
+    setSynthHarmonicity(snap.synthHarmonicity);
+    preDropStateRef.current = null;
+  };
+
   const initProceduralEngine = () => {
     initAudioGraph();
-    
+
     if (procSynthsRef.current) return;
 
     if (!procMixRef.current) {
-      procMixRef.current = new Tone.Gain(1);
-      
-      const reverb = new Tone.Freeverb({ roomSize: 0.8, dampening: 2000, wet: 0.5 });
-      const delay = new Tone.FeedbackDelay({ delayTime: "8n", feedback: 0.3, wet: 0.2 });
-      
+      procMixRef.current = new Tone.Gain(0.75);
+
+      const delay = new Tone.FeedbackDelay({ delayTime: 0.25, feedback: 0.28, wet: 0.2 });
+      const reverb = new Tone.Reverb({ decay: 2.2, wet: 0.4 });
+
       procMixRef.current.chain(delay, reverb);
       Tone.connect(reverb, mixBusRef.current);
     }
 
-    const padOpts = { volume: 0, oscillator: { type: "sine" }, modulation: { type: "triangle" }, envelope: { attack: 2, decay: 1, sustain: 0.8, release: 3 } };
-    const bellOpts = { volume: 0, oscillator: { type: "sine" }, modulation: { type: "sine" }, envelope: { attack: 0.01, decay: 1.5, sustain: 0, release: 1.5 } };
-    const stringOpts = { volume: 0, oscillator: { type: "sawtooth" }, modulation: { type: "sine" }, envelope: { attack: 1, decay: 1, sustain: 0.6, release: 2 } };
-    const pluckOpts = { volume: 0, oscillator: { type: "triangle" }, modulation: { type: "sine" }, envelope: { attack: 0.01, decay: 0.2, sustain: 0, release: 0.2 } };
-    const bassOpts = { volume: 0, oscillator: { type: "triangle" }, modulation: { type: "square" }, envelope: { attack: 0.1, decay: 1.5, sustain: 0.8, release: 1.5 } };
-
-    procSynthsRef.current = {
-      pad: new Tone.PolySynth(Tone.FMSynth, padOpts).connect(procMixRef.current),
-      bell: new Tone.PolySynth(Tone.FMSynth, bellOpts).connect(procMixRef.current),
-      string: new Tone.PolySynth(Tone.AMSynth, stringOpts).connect(procMixRef.current),
-      pluck: new Tone.PolySynth(Tone.FMSynth, pluckOpts).connect(procMixRef.current),
-      bass: new Tone.PolySynth(Tone.FMSynth, bassOpts).connect(procMixRef.current)
-    };
+    procSynthsRef.current = createSynthRack(procMixRef.current, true);
 
     if (!toneLeftPannerRef.current) {
       toneLeftPannerRef.current = new Tone.Panner(-1).connect(procMixRef.current);
@@ -196,109 +410,121 @@ function App() {
       toneRightPannerRef.current = new Tone.Panner(1).connect(procMixRef.current);
     }
 
-    procLeftSynthsRef.current = {
-      pad: new Tone.PolySynth(Tone.FMSynth, padOpts).connect(toneLeftPannerRef.current),
-      bell: new Tone.PolySynth(Tone.FMSynth, bellOpts).connect(toneLeftPannerRef.current),
-      string: new Tone.PolySynth(Tone.AMSynth, stringOpts).connect(toneLeftPannerRef.current),
-      pluck: new Tone.PolySynth(Tone.FMSynth, pluckOpts).connect(toneLeftPannerRef.current),
-      bass: new Tone.PolySynth(Tone.FMSynth, bassOpts).connect(toneLeftPannerRef.current)
-    };
+    procLeftSynthsRef.current = createSynthRack(toneLeftPannerRef.current, false);
+    procRightSynthsRef.current = createSynthRack(toneRightPannerRef.current, false);
 
-    procRightSynthsRef.current = {
-      pad: new Tone.PolySynth(Tone.FMSynth, padOpts).connect(toneRightPannerRef.current),
-      bell: new Tone.PolySynth(Tone.FMSynth, bellOpts).connect(toneRightPannerRef.current),
-      string: new Tone.PolySynth(Tone.AMSynth, stringOpts).connect(toneRightPannerRef.current),
-      pluck: new Tone.PolySynth(Tone.FMSynth, pluckOpts).connect(toneRightPannerRef.current),
-      bass: new Tone.PolySynth(Tone.FMSynth, bassOpts).connect(toneRightPannerRef.current)
-    };
+    for (const inst of INSTRUMENT_NAMES) {
+      const harm = synthHarmonicityRef.current[inst];
+      const vol = synthVolumesRef.current[inst];
+      const db = vol === 0 ? -60 : 20 * Math.log10(vol / 100);
+      applySynthHarmonicity(procSynthsRef.current[inst], harm);
+      applySynthHarmonicity(procLeftSynthsRef.current[inst], harm);
+      applySynthHarmonicity(procRightSynthsRef.current[inst], harm);
+      applySynthVolume(procSynthsRef.current[inst], db);
+      applySynthVolume(procLeftSynthsRef.current[inst], db);
+      applySynthVolume(procRightSynthsRef.current[inst], db);
+      prevHarmonicityRef.current[inst] = harm;
+      prevVolumesRef.current[inst] = vol;
+    }
+
+    ensureOrbitLfo({ tones: false, procedural: true });
   };
 
   useEffect(() => {
     if (!procSynthsRef.current) return;
-    Object.keys(synthHarmonicity).forEach(inst => {
+    for (const inst of INSTRUMENT_NAMES) {
       const val = synthHarmonicity[inst];
-      try {
-        if (procSynthsRef.current[inst]) procSynthsRef.current[inst].set({ harmonicity: val });
-        if (procLeftSynthsRef.current[inst]) procLeftSynthsRef.current[inst].set({ harmonicity: val });
-        if (procRightSynthsRef.current[inst]) procRightSynthsRef.current[inst].set({ harmonicity: val });
-      } catch (e) {}
-    });
+      if (prevHarmonicityRef.current[inst] === val) continue;
+      prevHarmonicityRef.current[inst] = val;
+      applySynthHarmonicity(procSynthsRef.current[inst], val);
+      applySynthHarmonicity(procLeftSynthsRef.current[inst], val);
+      applySynthHarmonicity(procRightSynthsRef.current[inst], val);
+    }
   }, [synthHarmonicity, isProceduralOn]);
 
   useEffect(() => {
     if (!procSynthsRef.current) return;
-    Object.keys(synthVolumes).forEach(inst => {
-      const db = synthVolumes[inst] === 0 ? -60 : 20 * Math.log10(synthVolumes[inst] / 100);
-      try {
-        if (procSynthsRef.current[inst]) procSynthsRef.current[inst].volume.rampTo(db, 0.1);
-        if (procLeftSynthsRef.current[inst]) procLeftSynthsRef.current[inst].volume.rampTo(db, 0.1);
-        if (procRightSynthsRef.current[inst]) procRightSynthsRef.current[inst].volume.rampTo(db, 0.1);
-      } catch (e) {}
-    });
+    for (const inst of INSTRUMENT_NAMES) {
+      const vol = synthVolumes[inst];
+      if (prevVolumesRef.current[inst] === vol) continue;
+      prevVolumesRef.current[inst] = vol;
+      const db = vol === 0 ? -60 : 20 * Math.log10(vol / 100);
+      applySynthVolume(procSynthsRef.current[inst], db);
+      applySynthVolume(procLeftSynthsRef.current[inst], db);
+      applySynthVolume(procRightSynthsRef.current[inst], db);
+    }
   }, [synthVolumes, isProceduralOn]);
 
   const currentChordIndexRef = useRef(0);
   const lastChordChangeRef = useRef(0);
-  const CHORDS = [
-    ["C4", "Eb4", "G4", "Bb4"], // Cm7
-    ["Ab3", "C4", "Eb4", "G4"], // Abmaj7
-    ["F3", "Ab3", "C4", "Eb4"], // Fm7
-    ["Bb3", "D4", "F4", "Ab4"], // Bb7
-  ];
 
   useEffect(() => {
-    // Clear all existing timeouts
+    releaseAllSynths();
+  }, [proceduralMode]);
+
+  useEffect(() => {
     Object.values(intervalsRef.current).forEach(clearTimeout);
     intervalsRef.current = {};
 
-    if (isProceduralOn) {
-      Object.keys(activeInstruments).forEach(inst => {
-        if (activeInstruments[inst]) {
-          
-          const playNote = () => {
-            if (!procSynthsRef.current) return;
-            
-            const currentIntervalMs = synthIntervalsRef.current[inst] || 2000;
-            const now = Tone.now();
-            const duration = (currentIntervalMs / 1000) * 0.8;
-            
-            if (proceduralModeRef.current === 'A') {
-              const chordIndex = currentChordIndexRef.current;
-              const chord = CHORDS[chordIndex];
+    if (!isProceduralOn) {
+      releaseAllSynths();
+      return undefined;
+    }
 
-              if (inst === 'pad') {
-                if (now - lastChordChangeRef.current > 4) {
-                  currentChordIndexRef.current = (chordIndex + 1) % CHORDS.length;
-                  lastChordChangeRef.current = now;
-                }
-                procSynthsRef.current[inst].triggerAttackRelease(chord, duration, now);
-              } else if (inst === 'bass') {
-                let root = chord[0];
-                if (root.includes('4')) root = root.replace('4', '2');
-                if (root.includes('3')) root = root.replace('3', '1');
-                procSynthsRef.current[inst].triggerAttackRelease(root, duration, now);
-              } else {
-                const octaves = inst === 'bell' ? ['4', '5'] : ['3', '4'];
-                const noteNames = chord.map(n => n.replace(/[0-9]/g, ''));
-                const noteName = noteNames[Math.floor(Math.random() * noteNames.length)];
-                const note = noteName + octaves[Math.floor(Math.random() * octaves.length)];
-                procSynthsRef.current[inst].triggerAttackRelease(note, duration, now);
-              }
-            } else {
-              procLeftSynthsRef.current[inst].triggerAttackRelease(leftFreqRef.current, duration, now);
-              procRightSynthsRef.current[inst].triggerAttackRelease(rightFreqRef.current, duration, now);
+    for (const inst of INSTRUMENT_NAMES) {
+      if (!activeInstruments[inst]) {
+        releaseAllSynths([inst]);
+        continue;
+      }
+
+      const playNote = () => {
+        if (!procSynthsRef.current) return;
+
+        const currentIntervalMs = Math.max(80, synthIntervalsRef.current[inst] || 2000);
+        const scheduleTime = Math.max(Tone.now() + 0.04, (lastNoteTimeRef.current[inst] || 0) + 0.01);
+        lastNoteTimeRef.current[inst] = scheduleTime;
+        const duration = Math.max(0.05, (currentIntervalMs / 1000) * 0.75);
+
+        if (proceduralModeRef.current === 'A') {
+          const chordIndex = currentChordIndexRef.current;
+          const chord = CHORDS[chordIndex];
+          const synth = procSynthsRef.current[inst];
+
+          if (inst === 'pad') {
+            if (scheduleTime - lastChordChangeRef.current > 4) {
+              currentChordIndexRef.current = (chordIndex + 1) % CHORDS.length;
+              lastChordChangeRef.current = scheduleTime;
             }
-            
-            intervalsRef.current[inst] = setTimeout(playNote, currentIntervalMs);
-          };
-          
-          playNote();
+            if (synth.activeVoices >= 8) {
+              synth.releaseAll(scheduleTime);
+            }
+            synth.triggerAttackRelease(chord, duration, scheduleTime);
+          } else if (inst === 'bass') {
+            let root = chord[0];
+            if (root.includes('4')) root = root.replace('4', '2');
+            if (root.includes('3')) root = root.replace('3', '1');
+            synth.triggerAttackRelease(root, Math.min(duration, 0.35), scheduleTime);
+          } else {
+            const octaves = inst === 'bell' ? ['4', '5'] : ['3', '4'];
+            const noteNames = chord.map(n => n.replace(/[0-9]/g, ''));
+            const noteName = noteNames[Math.floor(Math.random() * noteNames.length)];
+            const note = noteName + octaves[Math.floor(Math.random() * octaves.length)];
+            synth.triggerAttackRelease(note, duration, scheduleTime);
+          }
+        } else {
+          procLeftSynthsRef.current[inst].triggerAttackRelease(leftFreqRef.current, duration, scheduleTime);
+          procRightSynthsRef.current[inst].triggerAttackRelease(rightFreqRef.current, duration, scheduleTime);
         }
-      });
+
+        intervalsRef.current[inst] = setTimeout(playNote, currentIntervalMs);
+      };
+
+      playNote();
     }
 
     return () => {
       Object.values(intervalsRef.current).forEach(clearTimeout);
+      intervalsRef.current = {};
     };
   }, [isProceduralOn, activeInstruments]);
 
@@ -345,11 +571,11 @@ function App() {
         });
       }, 10000); // Every 10 seconds
     }
-    
+
     return () => {
       if (autoPilotTimer) clearInterval(autoPilotTimer);
     };
-  }, [isProceduralOn, isAutoPilotOn]);
+  }, [isProceduralOn, isAutoPilotOn, isDropModeOn, dropPhase]);
 
   useEffect(() => {
     let mainTimer = null;
@@ -359,24 +585,41 @@ function App() {
       if (dropPhase === 'normal') {
         const waitTime = 15000 + Math.random() * 10000; // 15-25 seconds
         mainTimer = setTimeout(() => {
+          preDropStateRef.current = {
+            activeInstruments: { ...activeInstrumentsRef.current },
+            synthIntervals: { ...synthIntervalsRef.current },
+            synthVolumes: { ...synthVolumesRef.current },
+            synthHarmonicity: { ...synthHarmonicityRef.current },
+          };
           setDropPhase('buildup');
         }, waitTime);
-      } 
-      else if (dropPhase === 'buildup') {
-        // Init buildup
+      } else if (dropPhase === 'buildup') {
+        releaseAllSynths(['bass']);
         setActiveInstruments({ pad: true, bell: true, string: true, pluck: true, bass: false });
-        
+
         // Ensure starting volumes are audible and intervals aren't stuck at extreme auto-pilot values
-        setSynthVolumes(prev => ({ ...prev, pad: Math.max(60, prev.pad), bell: Math.max(60, prev.bell), string: Math.max(60, prev.string), pluck: Math.max(60, prev.pluck) }));
-        setSynthIntervals(prev => ({ ...prev, pad: Math.min(2000, prev.pad), bell: Math.min(1000, prev.bell), string: Math.min(2000, prev.string), pluck: Math.min(800, prev.pluck) }));
-        
+        setSynthVolumes(prev => ({
+          ...prev,
+          pad: Math.max(60, prev.pad),
+          bell: Math.max(60, prev.bell),
+          string: Math.max(60, prev.string),
+          pluck: Math.max(60, prev.pluck),
+        }));
+        setSynthIntervals(prev => ({
+          ...prev,
+          pad: Math.min(2000, prev.pad),
+          bell: Math.min(1000, prev.bell),
+          string: Math.min(2000, prev.string),
+          pluck: Math.min(800, prev.pluck),
+        }));
+
         // Over 10 seconds, accelerate speeds and volumes every 500ms
         let step = 0;
-        const totalSteps = 20; // 10 seconds / 500ms
+        const totalSteps = 20;
         buildupInterval = setInterval(() => {
           step++;
           setSynthIntervals(prev => ({
-            pad: Math.max(400, Math.round(prev.pad * 0.9)),
+            pad: Math.max(600, Math.round(prev.pad * 0.92)),
             bell: Math.max(150, Math.round(prev.bell * 0.8)),
             string: Math.max(250, Math.round(prev.string * 0.85)),
             pluck: Math.max(80, Math.round(prev.pluck * 0.75)),
@@ -395,21 +638,27 @@ function App() {
             setDropPhase('drop');
           }
         }, 500);
-      }
-      else if (dropPhase === 'drop') {
-        // The Drop hits!
+      } else if (dropPhase === 'drop') {
+        // Release buildup tails immediately so they don't overload or clip into the drop
+        releaseAllSynths(['pad', 'bell', 'string', 'pluck']);
         setActiveInstruments({ pad: false, bell: false, string: false, pluck: false, bass: true });
         setSynthIntervals(prev => ({ ...prev, bass: 300 }));
         setSynthVolumes(prev => ({ ...prev, bass: 100 }));
-        setSynthHarmonicity(prev => ({ ...prev, bass: 1.0 })); // solid bass
-        
+        setSynthHarmonicity(prev => ({ ...prev, bass: 1.0 }));
+
         const dropTime = 15000 + Math.random() * 10000; // 15-25 seconds
         mainTimer = setTimeout(() => {
+          releaseAllSynths(['bass']);
+          restorePreDropSnapshot();
           setDropPhase('normal');
         }, dropTime);
       }
     } else {
-       if (dropPhase !== 'normal') setDropPhase('normal');
+      if (dropPhase !== 'normal') {
+        releaseAllSynths();
+        restorePreDropSnapshot();
+        setDropPhase('normal');
+      }
     }
 
     return () => {
@@ -420,56 +669,13 @@ function App() {
 
   const lfoRef = useRef(null);
   const lfoInverterRef = useRef(null);
+  const orbitSpeedRef = useRef(orbitSpeed);
+  useEffect(() => { orbitSpeedRef.current = orbitSpeed; }, [orbitSpeed]);
 
   useEffect(() => {
-    if (isOrbiting) {
-      const ctx = audioCtxRef.current;
-      if (!ctx) return;
-      
-      const frequencyHz = orbitSpeed / (2 * Math.PI);
-      
+    const teardownLfo = () => {
       if (lfoRef.current) {
-        try { lfoRef.current.stop(); } catch(e) {}
-        lfoRef.current.disconnect();
-      }
-      if (lfoInverterRef.current) {
-        lfoInverterRef.current.disconnect();
-      }
-      
-      const lfo = ctx.createOscillator();
-      lfo.type = 'sine';
-      lfo.frequency.value = frequencyHz;
-      
-      const inverter = ctx.createGain();
-      inverter.gain.value = -1;
-      
-      lfo.connect(inverter);
-      
-      if (leftPannerRef.current) {
-        leftPannerRef.current.pan.value = 0;
-        lfo.connect(leftPannerRef.current.pan);
-      }
-      if (rightPannerRef.current) {
-        rightPannerRef.current.pan.value = 0;
-        inverter.connect(rightPannerRef.current.pan);
-      }
-      
-      if (toneLeftPannerRef.current) {
-        toneLeftPannerRef.current.pan.value = 0;
-        Tone.connect(lfo, toneLeftPannerRef.current.pan);
-      }
-      if (toneRightPannerRef.current) {
-        toneRightPannerRef.current.pan.value = 0;
-        Tone.connect(inverter, toneRightPannerRef.current.pan);
-      }
-      
-      lfo.start();
-      lfoRef.current = lfo;
-      lfoInverterRef.current = inverter;
-      
-    } else {
-      if (lfoRef.current) {
-        try { lfoRef.current.stop(); } catch(e) {}
+        try { lfoRef.current.stop(); } catch { /* ignore if already stopped */ }
         lfoRef.current.disconnect();
         lfoRef.current = null;
       }
@@ -477,122 +683,130 @@ function App() {
         lfoInverterRef.current.disconnect();
         lfoInverterRef.current = null;
       }
-      
+    };
+
+    if (isOrbiting) {
+      ensureOrbitLfo();
+    } else {
+      teardownLfo();
       if (leftPannerRef.current) leftPannerRef.current.pan.value = -1;
       if (rightPannerRef.current) rightPannerRef.current.pan.value = 1;
       if (toneLeftPannerRef.current) toneLeftPannerRef.current.pan.value = -1;
       if (toneRightPannerRef.current) toneRightPannerRef.current.pan.value = 1;
     }
-    
-    return () => {
-      if (lfoRef.current) {
-        try { lfoRef.current.stop(); } catch(e) {}
-        lfoRef.current.disconnect();
-      }
-      if (lfoInverterRef.current) {
-        lfoInverterRef.current.disconnect();
-      }
-    };
-  }, [isOrbiting, orbitSpeed, isProceduralOn]);
+
+    return teardownLfo;
+  }, [isOrbiting]);
 
   useEffect(() => {
-    if (isPlaying && analyserRef.current && visualizerCanvasRef.current && waterfallCanvasRef.current) {
-      const analyser = analyserRef.current;
-      const vCanvas = visualizerCanvasRef.current;
-      const vCtx = vCanvas.getContext('2d', { alpha: false });
-      const wCanvas = waterfallCanvasRef.current;
-      const wCtx = wCanvas.getContext('2d', { alpha: false });
-      
-      const bufferLength = analyser.frequencyBinCount;
-      const dataArray = new Uint8Array(bufferLength);
-      
-      // We only draw the lower ~70% of bins because high frequencies are mostly empty in this ambient app
-      const drawBins = Math.floor(bufferLength * 0.7); 
-      
-      // Fill backgrounds initially
-      vCtx.fillStyle = '#0a0a1a';
-      vCtx.fillRect(0, 0, vCanvas.width, vCanvas.height);
-      wCtx.fillStyle = '#0a0a1a';
-      wCtx.fillRect(0, 0, wCanvas.width, wCanvas.height);
-      
-      const draw = () => {
-        visualizerAnimRef.current = requestAnimationFrame(draw);
-        analyser.getByteFrequencyData(dataArray);
-        
-        // --- 1. Draw Bars ---
-        // Semi-transparent clear for motion blur trail effect
-        vCtx.fillStyle = 'rgba(10, 10, 26, 0.5)';
-        vCtx.fillRect(0, 0, vCanvas.width, vCanvas.height);
-        
-        const barWidth = (vCanvas.width / drawBins) * 2.5;
-        let x = 0;
-        
-        const primaryColor = '#a855f7';
-        const secondaryColor = '#ec4899';
-        
-        for (let i = 0; i < drawBins; i++) {
-          const barHeight = (dataArray[i] / 255) * vCanvas.height;
-          
-          if (barHeight > 0) {
-            const gradient = vCtx.createLinearGradient(0, vCanvas.height, 0, vCanvas.height - barHeight);
-            gradient.addColorStop(0, primaryColor);
-            gradient.addColorStop(1, secondaryColor);
-            vCtx.fillStyle = gradient;
-            vCtx.fillRect(x, vCanvas.height - barHeight, barWidth, barHeight);
-          }
-          x += barWidth + 1;
-        }
-        
-        // --- Draw EQ Limit Curve ---
-        vCtx.beginPath();
-        vCtx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
-        vCtx.lineWidth = 3;
-        vCtx.lineJoin = 'round';
-        
-        const freqs = [100, 300, 700, 1200, 2000, 3500, 5500, 8000, 11000, 15000];
-        const maxFreq = (audioCtxRef.current?.sampleRate || 44100) / 2 * 0.7;
-        const currentEq = eqGainsRef.current;
-        
-        for (let i = 0; i < 10; i++) {
-          const eqX = (freqs[i] / maxFreq) * vCanvas.width;
-          const eqY = (currentEq[i] / -40) * vCanvas.height;
-          if (i === 0) {
-            vCtx.moveTo(eqX, eqY);
-          } else {
-            vCtx.lineTo(eqX, eqY);
-          }
-        }
-        vCtx.stroke();
-        
-        // --- 2. Draw Waterfall ---
-        // Shift existing image down by 1 pixel
-        wCtx.drawImage(wCanvas, 0, 0, wCanvas.width, wCanvas.height - 1, 0, 1, wCanvas.width, wCanvas.height - 1);
-        
-        // Draw the new row at the top (y=0)
-        for (let i = 0; i < wCanvas.width; i++) {
-          const binIndex = Math.floor((i / wCanvas.width) * drawBins);
-          const value = dataArray[binIndex];
-          
-          if (value === 0) {
-            wCtx.fillStyle = '#0a0a1a';
-          } else {
-            // Apply exponent to expand dynamic visual range
-            const intensity = Math.pow(value / 255, 3);
-            const h = 280 + (intensity * 40); // 280 (purple) to 320 (pink)
-            const l = Math.max(10, intensity * 70); // Lightness mapped to intensity
-            wCtx.fillStyle = `hsl(${h}, 100%, ${l}%)`; 
-          }
-          wCtx.fillRect(i, 0, 1, 1);
-        }
-      };
-      
-      draw();
-      
-      return () => {
-        if (visualizerAnimRef.current) cancelAnimationFrame(visualizerAnimRef.current);
-      };
+    if (isOrbiting && lfoRef.current && audioCtxRef.current) {
+      lfoRef.current.frequency.setTargetAtTime(
+        orbitSpeed / (2 * Math.PI),
+        audioCtxRef.current.currentTime,
+        0.05
+      );
     }
-  }, [isPlaying]);
+  }, [orbitSpeed, isOrbiting]);
+
+  const isVisualizerActive = isPlaying || isProceduralOn;
+
+  useEffect(() => {
+    if (!isVisualizerActive || !analyserRef.current || !visualizerCanvasRef.current || !waterfallCanvasRef.current) {
+      return undefined;
+    }
+
+    const analyser = analyserRef.current;
+    const vCanvas = visualizerCanvasRef.current;
+    const vCtx = vCanvas.getContext('2d', { alpha: false });
+    const wCanvas = waterfallCanvasRef.current;
+    const wCtx = wCanvas.getContext('2d', { alpha: false });
+
+    const bufferLength = analyser.frequencyBinCount;
+    const dataArray = new Uint8Array(bufferLength);
+    const drawBins = Math.floor(bufferLength * 0.7);
+
+    const vWidth = vCanvas.width;
+    const vHeight = vCanvas.height;
+    const barWidth = (vWidth / drawBins) * 2.5;
+    const barStep = barWidth + 1;
+    const visibleBarCount = Math.min(drawBins, Math.ceil(vWidth / barStep));
+
+    // Reuse a single gradient across all frames instead of allocating per bar per frame
+    const barGradient = vCtx.createLinearGradient(0, vHeight, 0, 0);
+    barGradient.addColorStop(0, '#a855f7');
+    barGradient.addColorStop(1, '#ec4899');
+
+    vCtx.fillStyle = '#0a0a1a';
+    vCtx.fillRect(0, 0, vWidth, vHeight);
+
+    const wWidth = wCanvas.width;
+    const wHeight = wCanvas.height;
+    const wImageData = wCtx.createImageData(wWidth, wHeight);
+    const wPixels = new Uint32Array(wImageData.data.buffer);
+    wPixels.fill(WATERFALL_LUT[0]);
+    wCtx.putImageData(wImageData, 0, 0);
+
+    const binMap = new Uint16Array(wWidth);
+    for (let i = 0; i < wWidth; i++) {
+      binMap[i] = Math.floor((i / wWidth) * drawBins);
+    }
+
+    const draw = () => {
+      visualizerAnimRef.current = requestAnimationFrame(draw);
+      analyser.getByteFrequencyData(dataArray);
+
+      // --- 1. Draw Bars ---
+      vCtx.fillStyle = 'rgba(10, 10, 26, 0.5)';
+      vCtx.fillRect(0, 0, vWidth, vHeight);
+
+      vCtx.fillStyle = barGradient;
+      let x = 0;
+      for (let i = 0; i < visibleBarCount; i++) {
+        const value = dataArray[i];
+        if (value > 0) {
+          const barHeight = (value / 255) * vHeight;
+          vCtx.fillRect(x, vHeight - barHeight, barWidth, barHeight);
+        }
+        x += barStep;
+      }
+
+      // --- Draw EQ Limit Curve ---
+      vCtx.beginPath();
+      vCtx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+      vCtx.lineWidth = 3;
+      vCtx.lineJoin = 'round';
+
+      const maxFreq = ((audioCtxRef.current?.sampleRate || 44100) / 2) * 0.7;
+      const currentEq = eqGainsRef.current;
+
+      for (let i = 0; i < EQ_FREQS.length; i++) {
+        const eqX = (EQ_FREQS[i] / maxFreq) * vWidth;
+        const eqY = (currentEq[i] / -40) * vHeight;
+        if (i === 0) {
+          vCtx.moveTo(eqX, eqY);
+        } else {
+          vCtx.lineTo(eqX, eqY);
+        }
+      }
+      vCtx.stroke();
+
+      // --- 2. Draw Waterfall (single ImageData blit, zero CSS color string parses) ---
+      wPixels.copyWithin(wWidth, 0, wWidth * (wHeight - 1));
+      for (let i = 0; i < wWidth; i++) {
+        wPixels[i] = WATERFALL_LUT[dataArray[binMap[i]]];
+      }
+      wCtx.putImageData(wImageData, 0, 0);
+    };
+
+    draw();
+
+    return () => {
+      if (visualizerAnimRef.current) {
+        cancelAnimationFrame(visualizerAnimRef.current);
+        visualizerAnimRef.current = null;
+      }
+    };
+  }, [isVisualizerActive]);
 
   const togglePlay = () => {
     if (!isPlaying) {
@@ -606,46 +820,67 @@ function App() {
   const startTones = () => {
     initAudioGraph();
     const ctx = audioCtxRef.current;
-    
+    const muteCarrier = isProceduralOn && proceduralMode === 'B';
+
     // Left Channel Setup
     leftOscRef.current = ctx.createOscillator();
     leftGainRef.current = ctx.createGain();
     leftPannerRef.current = ctx.createStereoPanner();
     leftPannerRef.current.pan.value = -1;
-    
+
     leftOscRef.current.type = leftWaveType;
     leftOscRef.current.frequency.setValueAtTime(leftFreq, ctx.currentTime);
-    leftGainRef.current.gain.setValueAtTime(leftVol / 100, ctx.currentTime);
-    
+    leftGainRef.current.gain.setValueAtTime(muteCarrier ? 0 : leftVol / 100, ctx.currentTime);
+
     leftOscRef.current.connect(leftGainRef.current);
     leftGainRef.current.connect(leftPannerRef.current);
     leftPannerRef.current.connect(mixBusRef.current);
-    
+
     // Right Channel Setup
     rightOscRef.current = ctx.createOscillator();
     rightGainRef.current = ctx.createGain();
     rightPannerRef.current = ctx.createStereoPanner();
     rightPannerRef.current.pan.value = 1;
-    
+
     rightOscRef.current.type = rightWaveType;
     rightOscRef.current.frequency.setValueAtTime(rightFreq, ctx.currentTime);
-    rightGainRef.current.gain.setValueAtTime(rightVol / 100, ctx.currentTime);
-    
+    rightGainRef.current.gain.setValueAtTime(muteCarrier ? 0 : rightVol / 100, ctx.currentTime);
+
     rightOscRef.current.connect(rightGainRef.current);
     rightGainRef.current.connect(rightPannerRef.current);
     rightPannerRef.current.connect(mixBusRef.current);
     rightOscRef.current.start();
     leftOscRef.current.start();
+
+    ensureOrbitLfo({ tones: true, procedural: false });
   };
 
   const stopTones = () => {
     if (leftOscRef.current) {
-      leftOscRef.current.stop();
+      try { leftOscRef.current.stop(); } catch { /* ignore if already stopped */ }
       leftOscRef.current.disconnect();
+      leftOscRef.current = null;
     }
     if (rightOscRef.current) {
-      rightOscRef.current.stop();
+      try { rightOscRef.current.stop(); } catch { /* ignore if already stopped */ }
       rightOscRef.current.disconnect();
+      rightOscRef.current = null;
+    }
+    if (leftGainRef.current) {
+      leftGainRef.current.disconnect();
+      leftGainRef.current = null;
+    }
+    if (rightGainRef.current) {
+      rightGainRef.current.disconnect();
+      rightGainRef.current = null;
+    }
+    if (leftPannerRef.current) {
+      leftPannerRef.current.disconnect();
+      leftPannerRef.current = null;
+    }
+    if (rightPannerRef.current) {
+      rightPannerRef.current.disconnect();
+      rightPannerRef.current = null;
     }
   };
 
@@ -801,14 +1036,13 @@ function App() {
     const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
     const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
     
-    const maxFreq = (audioCtxRef.current?.sampleRate || 44100) / 2 * 0.7;
+    const maxFreq = ((audioCtxRef.current?.sampleRate || 44100) / 2) * 0.7;
     const freqAtX = (x / rect.width) * maxFreq;
-    
-    const freqs = [100, 300, 700, 1200, 2000, 3500, 5500, 8000, 11000, 15000];
+
     let closestIndex = 0;
     let minDiff = Infinity;
-    for (let i = 0; i < freqs.length; i++) {
-      const diff = Math.abs(freqs[i] - freqAtX);
+    for (let i = 0; i < EQ_FREQS.length; i++) {
+      const diff = Math.abs(EQ_FREQS[i] - freqAtX);
       if (diff < minDiff) {
         minDiff = diff;
         closestIndex = i;
@@ -839,7 +1073,9 @@ function App() {
   
   const handlePointerUp = (e) => {
     isDrawingEqRef.current = false;
-    e.target.releasePointerCapture(e.pointerId);
+    if (e.target.hasPointerCapture?.(e.pointerId)) {
+      e.target.releasePointerCapture(e.pointerId);
+    }
   };
 
   return (
@@ -919,16 +1155,20 @@ function App() {
         <div className="procedural-controls" style={{ textAlign: 'center', marginBottom: '2rem', padding: '1.5rem', background: 'rgba(255,255,255,0.05)', borderRadius: '12px' }}>
           <h3 style={{ marginTop: 0, marginBottom: '1rem' }}>Synthetic Instrument Looper</h3>
           <div>
-            <button 
-              className={`btn ${isProceduralOn ? 'active' : ''}`} 
+            <button
+              className={`btn ${isProceduralOn ? 'active' : ''}`}
               onClick={async () => {
-                initAudioGraph();
-                initProceduralEngine();
-                await Tone.start();
-                if (Tone.context.state === 'suspended') {
-                   Tone.context.resume();
+                if (!isProceduralOn) {
+                  initAudioGraph();
+                  initProceduralEngine();
+                  await Tone.start();
+                  if (Tone.context.state === 'suspended') {
+                    await Tone.context.resume();
+                  }
+                  setIsProceduralOn(true);
+                } else {
+                  setIsProceduralOn(false);
                 }
-                setIsProceduralOn(!isProceduralOn);
               }}
             >
               {isProceduralOn ? 'LOOPER ON' : 'LOOPER OFF'}
@@ -942,7 +1182,7 @@ function App() {
                 if (Tone.context.state === 'suspended') Tone.context.resume();
                 initProceduralEngine();
                 if (procSynthsRef.current) {
-                  const now = Tone.now();
+                  const now = Tone.now() + 0.04;
                   procSynthsRef.current.pad.triggerAttackRelease("C4", "8n", now);
                   procSynthsRef.current.bell.triggerAttackRelease("E4", "8n", now + 0.5);
                   procSynthsRef.current.string.triggerAttackRelease("G4", "8n", now + 1.0);
